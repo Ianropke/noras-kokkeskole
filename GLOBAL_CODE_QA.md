@@ -206,10 +206,33 @@ Store arkitektoniske beslutninger skal dokumenteres i et kort format:
 
 ---
 
-## 🚀 19. Operationaliserings-Tjekliste for Kodeagenten
+## 🧪 20. Enterprise QA & Automatiseret Test-Arkitektur
+
+> *"En testplan uden risikostyring og målbare acceptkriterier er blot en ønske-tjekliste."*
+
+Agenten skal bygge automatiserede test-suiter ud fra følgende enterprise-principper:
+
+1. **Risikobaseret Fejl-Klassifikation (P0 - P4)**:
+   * **P0 (Critical)**: Datatab, crash, blokeret hovedflow -> 0-tolerance (release-blokerende).
+   * **P1 (High)**: Timer-fejl, låsesystem-svigt -> 0-tolerance (release-blokerende).
+   * **P2-P4**: Mindre kosmetiske afvigelser sættes i backlog.
+2. **Målbare Acceptkriterier (SLO/SLA)**:
+   * Erstat diffuse ord (*"kører uden lag"*) med eksplicitte tærskelværdier: LCP < 1.8s, FCP < 0.9s, CLS = 0.00, FPS ≥ 58, Video Latency ≤ 800ms, Touch Delay ≤ 16ms, Memory Delta < 5MB/30min.
+3. **Kaos- & Stresstests (Negative Chaos Testing)**:
+   * Test uforudsigelig brugertryk: Multi-tap spamming (20 taps/s), timer race conditions, WebKit autoplay-blokering og skærmrotation (180° orientation flip).
+4. **Grænseværdianalyse (Boundary Value Analysis - BVA)**:
+   * Unlock-systemer og tilstande skal testet på og omkring grænserne (`-1`, `0`, `3`, `6`, `999`, `null`, corrupted bytes).
+5. **Zero-Dependency Local Test Server**:
+   * For at undgå flakkende netværks-timeouts (`net::ERR_NETWORK_CHANGED`) eller CDN-lag under Playwright testkørsler, skal testscripts oprette en letvægts, nativ Node.js HTTP server (`http.createServer`) til 100% offline, stabil testafvikling.
+6. **Playwright Init Script Fall-pit**:
+   * Pas på med `context.addInitScript` til `localStorage` oprydning i Playwright, hvis testen udfører dynamiske mutationer med `page.reload()`, da init-scriptet genafvikles ved HVER navigation og overskriver de muterede testdata. Brug i stedet eksplicitte `page.evaluate(...)` opdateringer per test-trin.
+
+---
+
+## 🚀 21. Operationaliserings-Tjekliste for Kodeagenten
 1. ✅ **Design altid defensivt**: Byg API-fallbacks og sane defaults som standard.
 2. ✅ **Adskil konfigurationsdata**: Træk priser, satser og opskrifter ud i konfigurationsobjekter.
 3. ✅ **Prioritér Glanceability**: Direkte synlige labels frem for hover-tooltips.
 4. ✅ **Sikre sproglig kvalitet**: Danske sammensatte ord skrives i ét ord; brug direkte tiltale (2. person).
 5. ✅ **Deklarér antagelser i UI**: Gør systemets forudsætninger synlige for brugeren (f.eks. BMW iX1 badge).
-6. ✅ **Tjek altid for port-kollisioner og miljøvariabler defensivt.**
+6. ✅ **Kør altid automatiserede QA-suiter offline med native local server for 100% reproducerbarhed.**
