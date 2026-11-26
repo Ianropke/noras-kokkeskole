@@ -1,5 +1,11 @@
 {
-  "dependencies": {
+  "name": "noras-kokkeskole",
+  "private": true,
+  "version": "2.0.0",
+  "scripts": {
+    "test:qa": "node run_qa_suite.js"
+  },
+  "devDependencies": {
     "playwright": "^1.62.0"
   }
 }

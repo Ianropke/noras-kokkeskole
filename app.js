@@ -2,16 +2,69 @@
    NORAS KOKKESKOLE - APPLICATION LOGIC & AUDIO SYNTHESIZER
    ========================================================================== */
 
+// SAFE STORAGE HELPERS (QuotaExceededError & corrupted data hardened)
+function safeGetStorage(key) {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeSetStorage(key, value) {
+  try {
+    localStorage.setItem(key, String(value));
+  } catch {
+    // Gracefully ignore QuotaExceededError / private mode storage blocks
+  }
+}
+
+function safeRemoveStorage(key) {
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function loadStars() {
+  const raw = safeGetStorage('noras_stars');
+  if (raw === null) return 3;
+  const trimmed = String(raw).trim();
+  if (!/^-?\d+$/.test(trimmed)) return 0;
+  const parsed = parseInt(trimmed, 10);
+  if (!Number.isFinite(parsed) || parsed < 0) return 0;
+  return parsed;
+}
+
+function loadJsonStorage(key, fallback) {
+  const raw = safeGetStorage(key);
+  if (!raw) return fallback;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 // STATE MANAGEMENT
 const state = {
-  stars: parseInt(localStorage.getItem('noras_stars') || '3'),
+  stars: loadStars(),
   currentView: 'home', // home | ingredients | cooking | badges
   currentRecipe: 'pizza',
   currentStepIndex: 0,
+  portionMultiplier: 1, // 1 | 2
   timerInterval: null,
-  timerSeconds: 1800, // 30 min default
+  timerSeconds: 1800,
+  timerInitialSeconds: 1800,
   timerRunning: false,
-  checklist: {}
+  timerFinished: false,
+  quizAnswered: false,
+  wakeLockSentinel: null,
+  toastTimeout: null,
+  checklist: loadJsonStorage('noras_checklist_v2', {}),
+  completedRecipes: loadJsonStorage('noras_completed_recipes_v2', {})
 };
 
 // RECIPE DATA STRUCTURE WITH DEDICATED GOOGLE FLOW / PIXAR ASSETS
@@ -33,6 +86,8 @@ const recipeData = {
         num: 1,
         title: 'Vask hænderne godt! 🧼',
         text: 'Før vi rører ved dejen, skal vi vaske hænder med varmt vand og sæbe. Tæl langsomt til 20 mens du vasker boblerne væk!',
+        hasTimer: true,
+        timerSeconds: 20,
         mathHint: '💡 Tæl: 1, 2, 3... helt til 20!',
         mediaType: 'video',
         mediaSrc: 'assets/Child_hands_washing_with_soap_202607221138.mp4',
@@ -150,6 +205,8 @@ const recipeData = {
         num: 1,
         title: 'Vask hænderne godt! 🧼',
         text: 'Før vi pisker dejen, skal vi vaske hænder grundigt med varmt vand og sæbe. Tæl til 20 mens du vasker!',
+        hasTimer: true,
+        timerSeconds: 20,
         mathHint: '💡 Tæl: 1, 2, 3... helt til 20!',
         mediaType: 'video',
         mediaSrc: 'assets/Child_hands_washing_with_soap_202607221138.mp4',
@@ -249,6 +306,8 @@ const recipeData = {
         num: 1,
         title: 'Vask hænderne godt! 🧼',
         text: 'Før vi rører kagedejen sammen, skal vi vaske hænder med varmt vand og sæbe. Tæl til 20 mens du vasker!',
+        hasTimer: true,
+        timerSeconds: 20,
         mathHint: '💡 Tæl: 1, 2, 3... helt til 20!',
         mediaType: 'video',
         mediaSrc: 'assets/Child_hands_washing_with_soap_202607221138.mp4',
@@ -453,7 +512,7 @@ class VoiceoverManager {
 
   toggleSpeak(text) {
     if (!this.synth) {
-      alert('⚠️ Din browser understøtter ikke indbygget oplæsning.');
+      showToast('⚠️ Din browser understøtter ikke indbygget oplæsning.');
       return;
     }
 
@@ -464,7 +523,7 @@ class VoiceoverManager {
 
     this.stop();
     const utterance = new SpeechSynthesisUtterance(text);
-    
+
     if (this.danishVoice) {
       utterance.voice = this.danishVoice;
     }
@@ -473,7 +532,7 @@ class VoiceoverManager {
     utterance.pitch = 1.08;
 
     const btn = document.getElementById('speechBtn');
-    
+
     utterance.onstart = () => {
       if (btn) {
         btn.classList.add('speaking');
@@ -498,51 +557,175 @@ class VoiceoverManager {
 
 const voiceover = new VoiceoverManager();
 
-// HIGH-PERFORMANCE MEDIA PRELOADER & IMAGE CACHE
-function preloadRecipeVideos() {
-  const mediaPaths = new Set();
-  
-  // Collect all unique video and image paths
-  Object.values(recipeData).forEach(recipe => {
-    recipe.ingredients.forEach(ing => mediaPaths.add(ing.img));
-    recipe.steps.forEach(step => {
-      if (step.mediaSrc) mediaPaths.add(step.mediaSrc);
-    });
-  });
+// NON-BLOCKING IN-APP TOAST
+function showToast(message, durationMs = 3200) {
+  const el = document.getElementById('kitchenToast');
+  if (!el) return;
+  el.textContent = message;
+  el.hidden = false;
+  if (state.toastTimeout) clearTimeout(state.toastTimeout);
+  state.toastTimeout = setTimeout(() => {
+    el.hidden = true;
+  }, durationMs);
+}
 
-  // Preload in low-priority background thread
-  if ('requestIdleCallback' in window) {
-    requestIdleCallback(() => executePreload(mediaPaths));
-  } else {
-    setTimeout(() => executePreload(mediaPaths), 500);
+// SCREEN WAKE LOCK (Keep iPad/Phone awake in the kitchen)
+async function toggleWakeLock() {
+  sounds.playClick();
+  if (!('wakeLock' in navigator) || !navigator.wakeLock) {
+    showToast('ℹ️ Skærm-vågen understøttes ikke i denne browser.');
+    return;
+  }
+
+  try {
+    if (state.wakeLockSentinel) {
+      await state.wakeLockSentinel.release();
+      state.wakeLockSentinel = null;
+      updateWakeLockButton();
+      showToast('🌙 Skærm-lås slået fra');
+    } else {
+      state.wakeLockSentinel = await navigator.wakeLock.request('screen');
+      state.wakeLockSentinel.addEventListener('release', () => {
+        state.wakeLockSentinel = null;
+        updateWakeLockButton();
+      });
+      updateWakeLockButton();
+      showToast('☀️ Skærmen holdes vågen mens du laver mad!');
+    }
+  } catch {
+    showToast('⚠️ Kunne ikke aktivere skærm-vågen lige nu.');
   }
 }
 
-function executePreload(paths) {
-  paths.forEach(src => {
-    if (src.endsWith('.mp4')) {
-      const v = document.createElement('video');
-      v.preload = 'auto';
-      v.src = src;
-      v.muted = true;
+function updateWakeLockButton() {
+  const btn = document.getElementById('wakeLockBtn');
+  if (!btn) return;
+  const active = Boolean(state.wakeLockSentinel);
+  btn.classList.toggle('active', active);
+  btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+  btn.textContent = active ? '☀️ Skærm holdes vågen' : '☀️ Hold skærm vågen';
+}
+
+// SMART NEXT-STEP MEDIA PRELOADER (avoids downloading all 20 videos upfront)
+function preloadNextStepMedia(recipeId, currentStepIdx) {
+  const recipe = recipeData[recipeId];
+  if (!recipe) return;
+  const nextStep = recipe.steps[currentStepIdx + 1];
+  if (!nextStep || !nextStep.mediaSrc) return;
+
+  if (nextStep.mediaType === 'video') {
+    const v = document.createElement('video');
+    v.preload = 'metadata';
+    v.src = nextStep.mediaSrc;
+    v.muted = true;
+  } else {
+    const img = new Image();
+    img.decoding = 'async';
+    img.src = nextStep.mediaSrc;
+  }
+}
+
+// PORTION SCALING & SHOPPING LIST HELPERS
+function scaleIngredientText(text, multiplier) {
+  if (!multiplier || multiplier === 1) return text;
+  return text.replace(
+    /(\d+(?:[.,]\d+)?)(?=\s*(?:g\b|dl\b|kopper|kop\b|spsk|tsk|spiseskefulde|teskefulde|knivspids|Økologiske\s+Æg|Æg))/gi,
+    (match) => {
+      const num = parseFloat(match.replace(',', '.'));
+      if (!Number.isFinite(num)) return match;
+      const scaled = num * multiplier;
+      return Number.isInteger(scaled) ? String(scaled) : String(scaled).replace('.', ',');
+    }
+  );
+}
+
+function getChecklistKey(recipeId, ingId) {
+  return `${recipeId}:${ingId}`;
+}
+
+function setPortionMultiplier(mult) {
+  sounds.playClick();
+  state.portionMultiplier = mult === 2 ? 2 : 1;
+  openIngredients(state.currentRecipe);
+}
+
+function speakIngredients(recipeId) {
+  const recipe = recipeData[recipeId];
+  if (!recipe) return;
+  const items = recipe.ingredients.map((ing) => scaleIngredientText(ing.name, state.portionMultiplier));
+  const intro = state.portionMultiplier === 2 ? 'Til dobbelt portion skal du bruge: ' : 'Du skal bruge: ';
+  voiceover.toggleSpeak(`${intro}${items.join('. ')}.`);
+}
+
+async function copyShoppingList(recipeId) {
+  sounds.playClick();
+  const recipe = recipeData[recipeId];
+  if (!recipe) return;
+
+  const missing = recipe.ingredients.filter((ing) => !state.checklist[getChecklistKey(recipeId, ing.id)]);
+  const targetList = missing.length > 0 ? missing : recipe.ingredients;
+  const label = missing.length > 0 ? 'Mangler til' : 'Indkøbsliste til';
+  const portionLabel = state.portionMultiplier === 2 ? ' (2x dobbelt portion)' : '';
+  const text = `${label} ${recipe.title}${portionLabel}:\n` +
+    targetList.map((ing) => `- ${scaleIngredientText(ing.name, state.portionMultiplier)}`).join('\n');
+
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      showToast(`📋 Indkøbsliste (${targetList.length} ting) kopieret!`);
+      return;
+    }
+  } catch {
+    // Fallback below
+  }
+  showToast(`📋 ${targetList.length} ingredienser klar i listen!`);
+}
+
+function clearActiveTimer() {
+  if (state.timerInterval) {
+    clearInterval(state.timerInterval);
+    state.timerInterval = null;
+  }
+  state.timerRunning = false;
+  state.timerFinished = false;
+}
+
+function updateNavAriaCurrent() {
+  const map = {
+    home: 'navHome',
+    ingredients: 'navCook',
+    cooking: 'navCook',
+    badges: 'navBadges'
+  };
+  ['navHome', 'navCook', 'navBadges'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    if (map[state.currentView] === id) {
+      el.setAttribute('aria-current', 'page');
     } else {
-      const img = new Image();
-      img.decoding = 'async';
-      img.src = src;
+      el.removeAttribute('aria-current');
     }
   });
+}
+
+function scrollMainToTop() {
+  const main = document.getElementById('mainView');
+  if (main) main.scrollTop = 0;
 }
 
 // INITIALIZATION
 document.addEventListener('DOMContentLoaded', () => {
   updateStarDisplay();
+  updateNavAriaCurrent();
   renderHome();
-  preloadRecipeVideos();
 });
 
 function updateStarDisplay() {
-  document.getElementById('starCount').innerText = state.stars;
-  localStorage.setItem('noras_stars', state.stars);
+  const safeStars = Number.isFinite(state.stars) && state.stars >= 0 ? Math.floor(state.stars) : 0;
+  state.stars = safeStars;
+  const el = document.getElementById('starCount');
+  if (el) el.innerText = safeStars;
+  safeSetStorage('noras_stars', safeStars);
 }
 
 function addStars(num) {
@@ -553,9 +736,12 @@ function addStars(num) {
 // ROUTING & VIEW RENDERERS
 function goHome() {
   voiceover.stop();
+  clearActiveTimer();
   sounds.playClick();
   state.currentView = 'home';
+  updateNavAriaCurrent();
   renderHome();
+  scrollMainToTop();
 }
 
 function renderHome() {
@@ -650,45 +836,76 @@ function renderHome() {
 
 function soundLocked(msg = '🔒 Lav Pizzaen først for at opnå stjerner og låse op!') {
   sounds.playClick();
-  alert(msg);
+  showToast(msg);
 }
 
 // INGREDIENTS CHECKLIST VIEW
 function openIngredients(recipeId) {
   voiceover.stop();
+  clearActiveTimer();
   sounds.playClick();
   state.currentRecipe = recipeId;
   state.currentView = 'ingredients';
+  updateNavAriaCurrent();
   const recipe = recipeData[recipeId];
+
+  const checkedCount = recipe.ingredients.filter(
+    (ing) => state.checklist[getChecklistKey(recipeId, ing.id)]
+  ).length;
 
   const main = document.getElementById('mainView');
   main.innerHTML = `
     <div class="checklist-container">
-      <div class="step-num-badge">Trin 0 / ${recipe.steps.length}</div>
+      <div class="step-num-badge">Trin 0 / ${recipe.steps.length} · ${recipe.title}</div>
       <h2 class="step-title">Find ingredienserne frem 🛒</h2>
       <p class="step-text">Tjek dit køkken og sæt et flueben ud for hver ting, når du har fundet den!</p>
 
+      <div class="portion-bar">
+        <div class="portion-group" role="group" aria-label="Vælg portion">
+          <span class="portion-label">🍽️ Portion:</span>
+          <button type="button" class="portion-pill ${state.portionMultiplier === 1 ? 'active' : ''}" onclick="setPortionMultiplier(1)">1× Normal</button>
+          <button type="button" class="portion-pill ${state.portionMultiplier === 2 ? 'active' : ''}" onclick="setPortionMultiplier(2)">2× Dobbelt</button>
+        </div>
+        <div class="kitchen-actions-group">
+          <button type="button" id="speechBtn" class="kitchen-action-btn" onclick="speakIngredients('${recipeId}')">🔊 Læs listen højt</button>
+          <button type="button" class="kitchen-action-btn" onclick="copyShoppingList('${recipeId}')">📋 Kopiér indkøbsliste</button>
+        </div>
+      </div>
+
+      <div class="checklist-progress-bar">
+        ${checkedCount === recipe.ingredients.length
+          ? `✅ Alle ${recipe.ingredients.length} ingredienser er fundet frem!`
+          : `🛒 ${checkedCount} af ${recipe.ingredients.length} ingredienser fundet`}
+      </div>
+
       <div class="checklist-grid">
-        ${recipe.ingredients.map(ing => `
-          <div class="check-item ${state.checklist[ing.id] ? 'checked' : ''}" onclick="toggleCheck('${ing.id}')">
-            <div class="check-box">${state.checklist[ing.id] ? '✓' : ''}</div>
-            <img src="${ing.img}" alt="${ing.name}" class="check-item-img" decoding="async" loading="eager" width="90" height="90">
-            <span class="check-item-text">${ing.name}</span>
-          </div>
-        `).join('')}
+        ${recipe.ingredients.map((ing) => {
+          const isChecked = Boolean(state.checklist[getChecklistKey(recipeId, ing.id)]);
+          const scaledName = scaleIngredientText(ing.name, state.portionMultiplier);
+          return `
+            <div class="check-item ${isChecked ? 'checked' : ''}" role="checkbox" aria-checked="${isChecked}" tabindex="0" onclick="toggleCheck('${ing.id}')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();toggleCheck('${ing.id}');}">
+              <div class="check-box">${isChecked ? '✓' : ''}</div>
+              <img src="${ing.img}" alt="${scaledName}" class="check-item-img" decoding="async" loading="eager" width="90" height="90">
+              <span class="check-item-text">${scaledName}</span>
+            </div>
+          `;
+        }).join('')}
       </div>
 
       <div class="step-nav-bar">
-        <button class="big-btn prev" onclick="goHome()">⬅️ Tilbage</button>
-        <button class="big-btn next" onclick="openRecipeStep('${recipeId}', 0)">Klar! Start ➡️</button>
+        <button type="button" class="big-btn prev" onclick="goHome()">⬅️ Tilbage</button>
+        <button type="button" class="big-btn next" onclick="openRecipeStep('${recipeId}', 0)">Klar! Start ➡️</button>
       </div>
     </div>
   `;
+  scrollMainToTop();
 }
 
 function toggleCheck(ingId) {
-  state.checklist[ingId] = !state.checklist[ingId];
-  if (state.checklist[ingId]) {
+  const key = getChecklistKey(state.currentRecipe, ingId);
+  state.checklist[key] = !state.checklist[key];
+  safeSetStorage('noras_checklist_v2', JSON.stringify(state.checklist));
+  if (state.checklist[key]) {
     sounds.playPop();
   } else {
     sounds.playClick();
@@ -696,69 +913,97 @@ function toggleCheck(ingId) {
   openIngredients(state.currentRecipe);
 }
 
+function getDefaultTimerSeconds(step) {
+  if (typeof step.timerSeconds === 'number' && step.timerSeconds > 0) {
+    return step.timerSeconds;
+  }
+  return (step.timerMinutes || 10) * 60;
+}
+
 // COOKING STEP VIEW & VOICE/TIMER INTEGRATION
 function openRecipeStep(recipeId = 'pizza', stepIdx = 0) {
   voiceover.stop();
+  clearActiveTimer();
   sounds.playClick();
   state.currentRecipe = recipeId;
   state.currentStepIndex = stepIdx;
   state.currentView = 'cooking';
+  updateNavAriaCurrent();
 
   const recipe = recipeData[recipeId];
   const step = recipe.steps[stepIdx];
+  const defaultSecs = step.hasTimer ? getDefaultTimerSeconds(step) : 0;
+  let shouldAutoResumeTimer = false;
 
   // Set default timer duration depending on step, restoring from localStorage if active
   if (step.hasTimer) {
-    const savedTimerEnd = localStorage.getItem(`noras_timer_${recipeId}_${stepIdx}`);
+    state.timerInitialSeconds = defaultSecs;
+    const savedTimerEnd = safeGetStorage(`noras_timer_${recipeId}_${stepIdx}`);
     if (savedTimerEnd) {
-      const remainingSecs = Math.max(0, Math.floor((parseInt(savedTimerEnd) - Date.now()) / 1000));
-      state.timerSeconds = remainingSecs;
+      const remainingSecs = Math.max(0, Math.floor((parseInt(savedTimerEnd, 10) - Date.now()) / 1000));
       if (remainingSecs > 0) {
-        startTimer(false); // Resume running timer
+        state.timerSeconds = remainingSecs;
+        shouldAutoResumeTimer = true;
       } else {
-        localStorage.removeItem(`noras_timer_${recipeId}_${stepIdx}`);
-        state.timerSeconds = (step.timerMinutes || 10) * 60;
+        safeRemoveStorage(`noras_timer_${recipeId}_${stepIdx}`);
+        state.timerSeconds = defaultSecs;
       }
     } else {
-      state.timerSeconds = (step.timerMinutes || 10) * 60;
+      state.timerSeconds = defaultSecs;
     }
   }
+
+  const stepTextForSpeech = `${step.title.replace(/[^\p{L}\p{N}\s.,!?-]/gu, '')}. ${step.text}`;
+  const isShortTimer = step.hasTimer && defaultSecs < 120;
+  const pctRemaining = state.timerInitialSeconds > 0
+    ? Math.max(0, Math.min(100, Math.round((state.timerSeconds / state.timerInitialSeconds) * 100)))
+    : 0;
 
   const main = document.getElementById('mainView');
   main.innerHTML = `
     <div class="checklist-container">
-      
+
       <!-- STEP PROGRESS INDICATOR -->
       <div class="step-header">
-        <div style="font-family: var(--font-heading); font-size: 1.1rem; color: var(--primary-pink)">
-          ${recipe.title} - Trin ${step.num} af ${recipe.steps.length}
+        <div style="font-family: var(--font-heading); font-size: 1.05rem; color: var(--primary-pink)">
+          ${recipe.title} · Trin ${step.num} af ${recipe.steps.length}
         </div>
-        <div class="step-indicator">
+        <div class="step-indicator" role="tablist" aria-label="Trin i opskriften">
           ${recipe.steps.map((s, idx) => `
-            <div class="step-dot ${idx === stepIdx ? 'active' : (idx < stepIdx ? 'done' : '')}"></div>
+            <button
+              type="button"
+              class="step-dot ${idx === stepIdx ? 'active' : (idx < stepIdx ? 'done' : '')}"
+              onclick="openRecipeStep('${recipeId}', ${idx})"
+              aria-label="Gå til trin ${s.num}: ${s.title}"
+              aria-current="${idx === stepIdx ? 'step' : 'false'}"
+              title="Trin ${s.num}: ${s.title}"
+            ></button>
           `).join('')}
         </div>
       </div>
 
       <h2 class="step-title">${step.title}</h2>
 
-      <!-- VOICE READ ALOUD BUTTON -->
-      <div style="margin: 12px 0 18px 0; text-align: center;">
-        <button id="speechBtn" class="speech-btn" onclick="voiceover.toggleSpeak('${step.text.replace(/'/g, "\\'")}')">
+      <!-- VOICE READ ALOUD & KITCHEN WAKE-LOCK CONTROLS -->
+      <div class="step-controls-row">
+        <button type="button" id="speechBtn" class="speech-btn" onclick="voiceover.toggleSpeak('${stepTextForSpeech.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}')">
           🔊 Læs Højt for Mig!
+        </button>
+        <button type="button" id="wakeLockBtn" class="wake-lock-btn ${state.wakeLockSentinel ? 'active' : ''}" aria-pressed="${state.wakeLockSentinel ? 'true' : 'false'}" onclick="toggleWakeLock()">
+          ${state.wakeLockSentinel ? '☀️ Skærm holdes vågen' : '☀️ Hold skærm vågen'}
         </button>
       </div>
 
-      <!-- STEP MEDIA CONTENT (3D Claymation / Google Flow Video) -->
+      <!-- STEP MEDIA CONTENT -->
       <div class="step-media-container">
         ${step.mediaType === 'video' ? `
-          <video src="${step.mediaSrc}" class="step-video" autoplay loop muted playsinline decoding="async"></video>
+          <video src="${step.mediaSrc}" class="step-video" autoplay loop muted playsinline preload="metadata"></video>
         ` : `
           <img src="${step.mediaSrc}" alt="${step.title}" class="step-img" decoding="async" loading="eager">
         `}
       </div>
 
-      <p class="step-text" style="font-size: 1.25rem; line-height: 1.6; margin: 16px 0;">${step.text}</p>
+      <p class="step-text" style="font-size: 1.2rem; line-height: 1.6; margin: 14px 0;">${step.text}</p>
 
       ${step.mathHint ? `
         <div class="math-hint-box">
@@ -769,12 +1014,24 @@ function openRecipeStep(recipeId = 'pizza', stepIdx = 0) {
       <!-- IN-APP TIMER -->
       ${step.hasTimer ? `
         <div class="timer-container">
-          <div style="font-family: var(--font-heading); color: #718096;">Nedtællings-Timer ⏱️</div>
+          <div style="font-family: var(--font-heading); color: #718096;">
+            ${isShortTimer ? 'Håndvask-Timer (tæl til 20!) 🧼⏱️' : 'Nedtællings-Timer ⏱️'}
+          </div>
           <div id="timerDisplay" class="timer-display">${formatSeconds(state.timerSeconds)}</div>
+          <div class="timer-progress-track" aria-hidden="true">
+            <div id="timerProgressFill" class="timer-progress-fill" style="width: ${pctRemaining}%"></div>
+          </div>
+          <div id="timerAlarmBanner" class="timer-alarm-banner" hidden>
+            🔔 TIDEN ER GÅET! ${isShortTimer ? 'Flot vasket, Nora! 🧼✨' : 'Din mad eller dej er klar! 🎉'}
+          </div>
           <div class="timer-controls">
-            <button class="timer-btn start" onclick="startTimer()">Start ⏱️</button>
-            <button class="timer-btn pause" onclick="pauseTimer()">Pause ⏸️</button>
-            <button class="timer-btn reset" onclick="resetTimer(${step.timerMinutes || 10})">Nulstil 🔄</button>
+            <button type="button" class="timer-btn start" onclick="startTimer()">Start ⏱️</button>
+            <button type="button" class="timer-btn pause" onclick="pauseTimer()">Pause ⏸️</button>
+            <button type="button" class="timer-btn reset" onclick="resetTimer(${defaultSecs})">Nulstil 🔄</button>
+            ${!isShortTimer ? `
+              <button type="button" class="timer-btn adjust" onclick="adjustTimer(-60)">-1 min</button>
+              <button type="button" class="timer-btn adjust" onclick="adjustTimer(60)">+1 min</button>
+            ` : ''}
           </div>
         </div>
       ` : ''}
@@ -782,25 +1039,32 @@ function openRecipeStep(recipeId = 'pizza', stepIdx = 0) {
       <!-- BOTTOM NAVIGATION BUTTONS FOR STEP -->
       <div class="step-nav-bar">
         ${stepIdx > 0 ? `
-          <button class="big-btn prev" onclick="openRecipeStep('${recipeId}', ${stepIdx - 1})">⬅️ Forrige</button>
+          <button type="button" class="big-btn prev" onclick="openRecipeStep('${recipeId}', ${stepIdx - 1})">⬅️ Forrige</button>
         ` : `
-          <button class="big-btn prev" onclick="openIngredients('${recipeId}')">⬅️ Tjekliste</button>
+          <button type="button" class="big-btn prev" onclick="openIngredients('${recipeId}')">⬅️ Tjekliste</button>
         `}
 
         ${step.isFinal ? `
-          <button class="big-btn finish" onclick="finishRecipe('${recipeId}')">Færdig! Få 3 Stjerner ⭐⭐⭐</button>
+          <button type="button" class="big-btn finish" onclick="finishRecipe('${recipeId}')">Færdig! Få 3 Stjerner ⭐⭐⭐</button>
         ` : `
-          <button class="big-btn next" onclick="openRecipeStep('${recipeId}', ${stepIdx + 1})">Næste Trin ➡️</button>
+          <button type="button" class="big-btn next" onclick="openRecipeStep('${recipeId}', ${stepIdx + 1})">Næste Trin ➡️</button>
         `}
       </div>
 
     </div>
   `;
 
+  if (shouldAutoResumeTimer) {
+    startTimer(false);
+  }
+
   const activeVideo = main.querySelector('video');
   if (activeVideo) {
     activeVideo.play().catch(() => {});
   }
+
+  preloadNextStepMedia(recipeId, stepIdx);
+  scrollMainToTop();
 }
 
 // Backward compatibility helper
@@ -810,51 +1074,77 @@ function openPizzaRecipe(stepIdx = 0) {
 
 // TIMER LOGIC WITH LOCALSTORAGE PERSISTENCE
 function formatSeconds(totalSecs) {
-  const mins = Math.floor(totalSecs / 60);
-  const secs = totalSecs % 60;
+  const safe = Math.max(0, Math.floor(totalSecs));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
   return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
 }
 
 function startTimer(setNewEndTime = true) {
   if (state.timerRunning) return;
+  if (state.timerSeconds <= 0) {
+    state.timerSeconds = state.timerInitialSeconds || 20;
+  }
   sounds.playClick();
   state.timerRunning = true;
+  state.timerFinished = false;
+
+  const alarmBanner = document.getElementById('timerAlarmBanner');
+  if (alarmBanner) alarmBanner.hidden = true;
 
   if (setNewEndTime) {
     const timerEndTime = Date.now() + (state.timerSeconds * 1000);
-    localStorage.setItem(`noras_timer_${state.currentRecipe}_${state.currentStepIndex}`, timerEndTime);
+    safeSetStorage(`noras_timer_${state.currentRecipe}_${state.currentStepIndex}`, timerEndTime);
   }
 
   state.timerInterval = setInterval(() => {
-    const savedTimerEnd = localStorage.getItem(`noras_timer_${state.currentRecipe}_${state.currentStepIndex}`);
+    const savedTimerEnd = safeGetStorage(`noras_timer_${state.currentRecipe}_${state.currentStepIndex}`);
     if (savedTimerEnd) {
-      state.timerSeconds = Math.max(0, Math.floor((parseInt(savedTimerEnd) - Date.now()) / 1000));
+      state.timerSeconds = Math.max(0, Math.floor((parseInt(savedTimerEnd, 10) - Date.now()) / 1000));
     } else {
-      state.timerSeconds--;
+      state.timerSeconds = Math.max(0, state.timerSeconds - 1);
     }
 
     updateTimerDisplay();
 
     if (state.timerSeconds <= 0) {
-      clearInterval(state.timerInterval);
-      state.timerRunning = false;
-      localStorage.removeItem(`noras_timer_${state.currentRecipe}_${state.currentStepIndex}`);
+      clearActiveTimer();
+      state.timerFinished = true;
+      safeRemoveStorage(`noras_timer_${state.currentRecipe}_${state.currentStepIndex}`);
       sounds.playFanfare();
-      alert('🔔 TIDEN ER GÅET! Din mad/dej er klar! 🎉');
+      const banner = document.getElementById('timerAlarmBanner');
+      if (banner) banner.hidden = false;
+      showToast('🔔 Tiden er gået! Godt gået, Nora! 🎉', 5000);
     }
   }, 1000);
 }
 
 function pauseTimer() {
   sounds.playClick();
-  clearInterval(state.timerInterval);
-  state.timerRunning = false;
-  localStorage.removeItem(`noras_timer_${state.currentRecipe}_${state.currentStepIndex}`);
+  clearActiveTimer();
+  safeRemoveStorage(`noras_timer_${state.currentRecipe}_${state.currentStepIndex}`);
 }
 
-function resetTimer(mins) {
+function resetTimer(totalSecs) {
   pauseTimer();
-  state.timerSeconds = mins * 60;
+  const safeSecs = totalSecs > 0 ? totalSecs : 600;
+  state.timerSeconds = safeSecs;
+  state.timerInitialSeconds = safeSecs;
+  const alarmBanner = document.getElementById('timerAlarmBanner');
+  if (alarmBanner) alarmBanner.hidden = true;
+  updateTimerDisplay();
+}
+
+function adjustTimer(deltaSecs) {
+  sounds.playClick();
+  state.timerSeconds = Math.max(60, state.timerSeconds + deltaSecs);
+  if (state.timerSeconds > state.timerInitialSeconds) {
+    state.timerInitialSeconds = state.timerSeconds;
+  }
+  if (state.timerRunning) {
+    const timerEndTime = Date.now() + (state.timerSeconds * 1000);
+    safeSetStorage(`noras_timer_${state.currentRecipe}_${state.currentStepIndex}`, timerEndTime);
+  }
   updateTimerDisplay();
 }
 
@@ -862,6 +1152,11 @@ function updateTimerDisplay() {
   const display = document.getElementById('timerDisplay');
   if (display) {
     display.innerText = formatSeconds(state.timerSeconds);
+  }
+  const fill = document.getElementById('timerProgressFill');
+  if (fill && state.timerInitialSeconds > 0) {
+    const pct = Math.max(0, Math.min(100, Math.round((state.timerSeconds / state.timerInitialSeconds) * 100)));
+    fill.style.width = `${pct}%`;
   }
 }
 
@@ -896,8 +1191,12 @@ const recipeQuizzes = {
 // FINISH RECIPE CELEBRATION WITH QUIZ
 function finishRecipe(recipeId = 'pizza') {
   voiceover.stop();
+  clearActiveTimer();
   sounds.playFanfare();
   addStars(3);
+  state.quizAnswered = false;
+  state.completedRecipes[recipeId] = true;
+  safeSetStorage('noras_completed_recipes_v2', JSON.stringify(state.completedRecipes));
 
   if (window.confetti) {
     confetti({
@@ -954,19 +1253,25 @@ function finishRecipe(recipeId = 'pizza') {
 }
 
 function answerQuiz(optIdx, isCorrect) {
+  if (state.quizAnswered) return;
   const btns = document.querySelectorAll('.quiz-opt-btn');
+  if (!btns[optIdx]) return;
   if (isCorrect) {
+    state.quizAnswered = true;
     sounds.playChime();
     addStars(1);
     btns[optIdx].classList.add('correct-opt');
     btns[optIdx].innerHTML += ' 🎉 RIGTIGT! (+1 BONUS ⭐)';
+    btns.forEach((btn) => { btn.disabled = true; });
     if (window.confetti) {
       confetti({ particleCount: 80, spread: 60, origin: { y: 0.7 } });
     }
   } else {
     sounds.playClick();
     btns[optIdx].classList.add('wrong-opt');
-    btns[optIdx].innerHTML += ' ❌ Prøv igen!';
+    if (!btns[optIdx].innerHTML.includes('Prøv igen')) {
+      btns[optIdx].innerHTML += ' ❌ Prøv igen!';
+    }
   }
 }
 
@@ -1020,10 +1325,13 @@ function printDiploma() {
 // BADGES & DIPLOMA VIEW
 function openBadges() {
   voiceover.stop();
+  clearActiveTimer();
   sounds.playClick();
   state.currentView = 'badges';
-  const isPancakesCompleted = state.stars >= 6;
-  const isCakeCompleted = state.stars >= 9;
+  updateNavAriaCurrent();
+  const isPizzaCompleted = Boolean(state.completedRecipes.pizza) || state.stars >= 3;
+  const isPancakesCompleted = Boolean(state.completedRecipes.pancakes) || state.stars >= 6;
+  const isCakeCompleted = Boolean(state.completedRecipes.chocolate_cake) || state.stars >= 9;
 
   const main = document.getElementById('mainView');
   main.innerHTML = `
@@ -1039,10 +1347,10 @@ function openBadges() {
       </div>
 
       <div class="badges-grid">
-        <div class="badge-card">
-          <img src="assets/pizza_trophy.jpg" alt="Pizza Trofæ" class="custom-trophy-img">
+        <div class="badge-card" style="${isPizzaCompleted ? '' : 'opacity: 0.65;'}">
+          <img src="assets/pizza_trophy.jpg" alt="Pizza Trofæ" class="custom-trophy-img" style="${isPizzaCompleted ? '' : 'filter: grayscale(50%);'}">
           <div class="badge-title">Dej-Mester & Pizza-Mester</div>
-          <span class="tag" style="background:#E6FFFA; color:#049A73;">Opnået! ⭐</span>
+          ${isPizzaCompleted ? `<span class="tag" style="background:#E6FFFA; color:#049A73;">Opnået! ⭐</span>` : `<span class="tag">Lav Pizza</span>`}
         </div>
 
         <div class="badge-card">

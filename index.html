@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
   <title>Noras Kokkeskole 🍕</title>
-  
+
   <!-- PERFORMANCE & DNS PREFETCH HINTS -->
   <link rel="dns-prefetch" href="https://fonts.googleapis.com">
   <link rel="dns-prefetch" href="https://fonts.gstatic.com">
@@ -22,6 +22,7 @@
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="Noras Kokkeskole">
+  <link rel="icon" type="image/jpeg" href="assets/chef_mascot.jpg">
   <link rel="apple-touch-icon" href="assets/chef_mascot.jpg">
   <meta name="theme-color" content="#FF5A5F">
 
@@ -34,19 +35,22 @@
 
     <!-- HEADER / TOPBAR -->
     <header class="top-bar">
-      <div class="logo-area" onclick="goHome()">
+      <button type="button" class="logo-area" onclick="goHome()" aria-label="Gå til forsiden">
         <img src="assets/chef_mascot.jpg" alt="Chef Nora" class="custom-logo-img" decoding="async" fetchpriority="high" width="56" height="56">
         <div class="logo-text">
           <h1>Noras Kokkeskole</h1>
           <span class="sub-logo">Lær at lave lækker mad fra bunden!</span>
         </div>
-      </div>
-      
-      <div class="user-badge">
-        <span class="star-icon">⭐</span>
+      </button>
+
+      <div class="user-badge" aria-label="Optjente stjerner">
+        <span class="star-icon" aria-hidden="true">⭐</span>
         <span id="starCount">0</span> Stjerner
       </div>
     </header>
+
+    <!-- NON-BLOCKING IN-APP TOAST / ALARM FEEDBACK -->
+    <div id="kitchenToast" class="kitchen-toast" role="status" aria-live="polite" hidden></div>
 
     <!-- MAIN CONTENT VIEW AREA -->
     <main id="mainView" class="main-content">
@@ -54,17 +58,17 @@
     </main>
 
     <!-- BOTTOM NAVIGATION / FOOTER -->
-    <footer class="bottom-bar">
-      <button class="nav-btn" onclick="goHome()">
-        <span class="btn-icon">🏠</span>
+    <footer class="bottom-bar" role="navigation" aria-label="Hovednavigation">
+      <button type="button" id="navHome" class="nav-btn" onclick="goHome()">
+        <span class="btn-icon" aria-hidden="true">🏠</span>
         <span class="btn-label">Hjem</span>
       </button>
-      <button class="nav-btn primary-nav" onclick="openPizzaRecipe()">
-        <span class="btn-icon">🍕</span>
+      <button type="button" id="navCook" class="nav-btn primary-nav" onclick="openPizzaRecipe()">
+        <span class="btn-icon" aria-hidden="true">🍕</span>
         <span class="btn-label">Lav Pizza</span>
       </button>
-      <button class="nav-btn" onclick="openBadges()">
-        <span class="btn-icon">🏆</span>
+      <button type="button" id="navBadges" class="nav-btn" onclick="openBadges()">
+        <span class="btn-icon" aria-hidden="true">🏆</span>
         <span class="btn-label">Mine Trofæer</span>
       </button>
     </footer>
@@ -76,7 +80,7 @@
     <!-- Populated dynamically via JS for print -->
   </div>
 
-  <!-- Audio Context Helper Scripts & Confetti JS (Async for zero render blocking) -->
+  <!-- Confetti JS (Async for zero render blocking) -->
   <script src="https://cdn.jsdelivr.net/npm/canvas-confetti@1.6.0/dist/confetti.browser.min.js" async></script>
   <script src="app.js"></script>
 </body>

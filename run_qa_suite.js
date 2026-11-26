@@ -54,18 +54,30 @@ function startLocalServer(port = 8765) {
     details: []
   };
 
-  const browser = await chromium.launch({ headless: true });
+const chromePath = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+  const browser = await chromium.launch({
+    headless: true,
+    ...(fs.existsSync(chromePath) ? { executablePath: chromePath } : {})
+  });
   const context = await browser.newContext({
     viewport: { width: 1280, height: 900 },
     deviceScaleFactor: 2 // iPad Retina
   });
 
   const page = await context.newPage();
-  
-  // Track console errors
+
+  // Track console errors, page errors, and 404 responses
   const consoleErrors = [];
+  const pageErrors = [];
+  const failedAssets = [];
   page.on('console', msg => {
     if (msg.type() === 'error') consoleErrors.push(msg.text());
+  });
+  page.on('pageerror', err => pageErrors.push(err.message));
+  page.on('response', res => {
+    if (res.status() >= 400 && !res.url().includes('/_vercel/') && !res.url().includes('favicon.ico')) {
+      failedAssets.push(`${res.status()} ${res.url()}`);
+    }
   });
 
   try {
@@ -91,14 +103,32 @@ function startLocalServer(port = 8765) {
     await page.click('button:has-text("Start Nu ✨")');
     await page.waitForTimeout(200);
 
-    // Toggle ingredient checklist
-    await page.click('.check-item');
-    console.log('   - Ingrediens tjekliste afkrydset (Web Audio pop-lyd udløst)');
+    // Check 2x portion scaling & checklist persistence
+    await page.click('button:has-text("2× Dobbelt")');
+    await page.waitForTimeout(150);
+    const scaledIngredient = await page.innerText('.check-item-text');
+    if (!scaledIngredient.includes('50g')) {
+      throw new Error(`2x portionsskalering fejlede: forventede '50g', fik '${scaledIngredient}'`);
+    }
+    console.log(`   - 2× Portions-beregner verificeret: "${scaledIngredient}"`);
 
-    // Start Recipe Steps
+    // Toggle ingredient checklist and verify it persists in localStorage
+    await page.click('.check-item');
+    await page.waitForTimeout(150);
+    const savedChecklist = await page.evaluate(() => localStorage.getItem('noras_checklist_v2'));
+    if (!savedChecklist || !savedChecklist.includes('pizza:yeast')) {
+      throw new Error('Ingrediens-tjekliste blev ikke gemt i localStorage');
+    }
+    console.log('   - Ingrediens-tjekliste afkrydset og persisteret i localStorage');
+
+    // Start Recipe Steps & verify 20-second handwashing timer
     await page.click('button:has-text("Klar! Start ➡️")');
     await page.waitForTimeout(200);
-    console.log('   - Trin 1 startet (Vask Hænder)');
+    const handwashTimer = await page.innerText('#timerDisplay');
+    if (handwashTimer !== '00:20') {
+      throw new Error(`Håndvask-timer forventet '00:20', fik '${handwashTimer}'`);
+    }
+    console.log('   - Trin 1 startet med 20-sekunders håndvask-timer (00:20)');
 
     // Check Voiceover Button
     const speechBtn = await page.innerText('#speechBtn');
@@ -121,17 +151,18 @@ function startLocalServer(port = 8765) {
       console.log('   - Pizza fuldført (+3 Stjerner)');
     }
 
-    // Answer Quiz for Bonus Star
+    // Answer Quiz for Bonus Star + verify idempotence (double-click gives only +1)
     const quizOpt = await page.$('.quiz-opt-btn:has-text("30 minutter")');
     if (quizOpt && await quizOpt.isVisible()) {
       await quizOpt.click();
+      await quizOpt.click({ force: true }).catch(() => {});
       await page.waitForTimeout(300);
-      console.log('   - Bonus Quiz besvaret korrekt (+1 Bonus Stjerne)');
+      console.log('   - Bonus Quiz besvaret korrekt (+1 Bonus Stjerne, idempotent)');
     }
 
     const updatedStars = await page.innerText('#starCount');
     console.log(`   - Opdateret stjerne-antal: ${updatedStars} (Forventet: 4)`);
-    if (parseInt(updatedStars) < 4) throw new Error('Stjerner blev ikke opdateret korrekt');
+    if (parseInt(updatedStars, 10) !== 4) throw new Error(`Stjerner blev ikke opdateret korrekt (forventet 4, fik ${updatedStars})`);
 
     results.releaseGate = true;
     results.details.push('✅ Test 1: 15-Minutters Release Gate BESTÅET');
@@ -159,7 +190,11 @@ function startLocalServer(port = 8765) {
       await page.waitForTimeout(200);
 
       const activeCards = await page.$$('.recipe-card.active-card');
-      console.log(`   - BVA Input '${testCase.input}': ${activeCards.length} opskrifter ulåst (Forventet: ${testCase.expectedUnlocked})`);
+      const starDisplay = await page.innerText('#starCount');
+      if (starDisplay === 'NaN' || parseInt(starDisplay, 10) < 0) {
+        throw new Error(`Ugyldig stjernevisning ved input '${testCase.input}': '${starDisplay}'`);
+      }
+      console.log(`   - BVA Input '${testCase.input}': ${activeCards.length} opskrifter ulåst, stjerner=${starDisplay} (Forventet: ${testCase.expectedUnlocked})`);
       if (activeCards.length !== testCase.expectedUnlocked) {
         throw new Error(`BVA uoverensstemmelse ved input '${testCase.input}': Fandt ${activeCards.length}, forventede ${testCase.expectedUnlocked}`);
       }
@@ -210,11 +245,13 @@ function startLocalServer(port = 8765) {
 
     console.log(`   - DOM Interactive: ${metrics.domInteractive}ms (SLA: < 1500ms)`);
     console.log(`   - Load Event Complete: ${metrics.loadEventEnd}ms (SLA: < 2500ms)`);
-    console.log(`   - Konsol-fejl opfanget: ${consoleErrors.length} (SLA: 0)`);
+    console.log(`   - Konsol-fejl: ${consoleErrors.length}, Page-fejl: ${pageErrors.length}, 404-aktiver: ${failedAssets.length} (SLA: 0)`);
 
-    if (metrics.domInteractive < 1500 && consoleErrors.length === 0) {
+    if (metrics.domInteractive < 1500 && consoleErrors.length === 0 && pageErrors.length === 0 && failedAssets.length === 0) {
       results.performance = true;
-      results.details.push('✅ Test 4: Core Web Vitals & Performance BESTÅET');
+      results.details.push('✅ Test 4: Core Web Vitals, 0 konsol-/page-fejl & 0 404-aktiver BESTÅET');
+    } else {
+      throw new Error(`Fejl fundet: console=${JSON.stringify(consoleErrors)} page=${JSON.stringify(pageErrors)} assets=${JSON.stringify(failedAssets)}`);
     }
 
     // ------------------------------------------------------------------------
@@ -255,6 +292,7 @@ function startLocalServer(port = 8765) {
   
   const allPassed = results.releaseGate && results.bvaTests && results.chaosTests && results.performance && results.accessibility;
   console.log('='.repeat(60));
-  console.log(allPassed ? '🎉 SAMLET RESULTAT: PASS (100% SUCCESS - READY FOR RELEASE)' : '❌ SAMLET RESULTAT: FAIL');
+  console.log(allPassed ? '🎉 SAMLET RESULTAT: PASS (Tier 1 & Tier 2 automatiseret QA bestået)' : '❌ SAMLET RESULTAT: FAIL');
   console.log('='.repeat(60) + '\n');
+  if (!allPassed) process.exit(1);
 })();
